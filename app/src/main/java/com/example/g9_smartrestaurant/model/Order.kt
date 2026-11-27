@@ -9,5 +9,6 @@ data class Order(
     val createdAt: Long = System.currentTimeMillis(),
     val eta: Int = 0,
     val items: List<OrderItem> = emptyList(),
+    val readyItemKeys: List<String> = emptyList(),
     val cancelReason: String = ""
 )

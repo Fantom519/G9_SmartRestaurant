@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -327,6 +328,10 @@ fun ManagerOverviewTab(
     var timeFilterIndex by remember { mutableIntStateOf(0) }
     val filterLabels = listOf("Hôm nay", "7 ngày qua", "Tháng này", "Tất cả")
 
+    val menuPrepMap = remember(menuList) {
+        menuList.associate { it.name.trim().lowercase() to it.prepTime.toInt() }
+    }
+
     val filteredOrders = remember(ordersList, timeFilterIndex) {
         val startOfToday = Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, 0)
@@ -549,6 +554,15 @@ fun ManagerOverviewTab(
                 }
             }
         }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // PHÂN TÍCH TẢI HỆ THỐNG & KHUNG GIỜ CAO ĐIỂM (09:00 - 22:00)
+        RushHourAnalyticsSection(
+            allOrders = ordersList,
+            totalTablesCount = 12,
+            menuPrepTimeMap = menuPrepMap
+        )
 
         Spacer(modifier = Modifier.height(20.dp))
 
@@ -1109,7 +1123,7 @@ fun MenuItemEditDialog(
 }
 
 // ==========================================
-// TAB 3: QUẢN LÝ ĐƠN HÀNG
+// TAB 3: QUẢN LÝ ĐƠN HÀNG (CÓ THANH LỌC TRẠNG THÁI)
 // ==========================================
 @Composable
 fun ManagerOrdersTab(
@@ -1120,27 +1134,119 @@ fun ManagerOrdersTab(
     val formatter = remember { DecimalFormat("#,###đ") }
     val dateFormat = remember { SimpleDateFormat("HH:mm - dd/MM/yyyy", Locale.getDefault()) }
 
+    // 0: Tất cả, 1: Xác nhận (PLACED/CONFIRMED), 2: Chuẩn bị (PREPARING), 3: Sẵn sàng (READY), 4: Hoàn thành (COMPLETED), 5: Đã hủy
+    var selectedFilterIndex by remember { mutableIntStateOf(1) }
+
+    fun getStatusCategory(order: Order): Int {
+        val statusStr = try { order.status.name } catch (e: Exception) { order.status.toString() }
+        return when {
+            statusStr.contains("PLACED", ignoreCase = true) ||
+                    statusStr.contains("CONFIRMED", ignoreCase = true) -> 1
+            statusStr.contains("PREPARING", ignoreCase = true) -> 2
+            statusStr.contains("READY", ignoreCase = true) -> 3
+            statusStr.contains("COMPLETED", ignoreCase = true) ||
+                    statusStr.contains("SERVED", ignoreCase = true) -> 4
+            statusStr.contains("CANCELLED", ignoreCase = true) -> 5
+            else -> 1
+        }
+    }
+
+    val filterTabs = listOf(
+        0 to "Tất cả (${ordersList.size})",
+        1 to "Xác nhận (${ordersList.count { getStatusCategory(it) == 1 }})",
+        2 to "Chuẩn bị (${ordersList.count { getStatusCategory(it) == 2 }})",
+        3 to "Sẵn sàng (${ordersList.count { getStatusCategory(it) == 3 }})",
+        4 to "Hoàn thành (${ordersList.count { getStatusCategory(it) == 4 }})",
+        5 to "Đã hủy (${ordersList.count { getStatusCategory(it) == 5 }})"
+    )
+
+    val displayedOrders = remember(ordersList, selectedFilterIndex) {
+        if (selectedFilterIndex == 0) {
+            ordersList
+        } else {
+            ordersList.filter { getStatusCategory(it) == selectedFilterIndex }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp)
     ) {
-        Text("Tất cả đơn hàng hệ thống", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = BluePrimary)
-        Text("Nhấn vào đơn bất kỳ để xem chi tiết thông tin", fontSize = 12.sp, color = Color.Gray)
+        Text("Quản lý đơn hàng hệ thống", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = BluePrimary)
+        Text("Chọn trạng thái bên dưới để lọc danh sách đơn hàng", fontSize = 12.sp, color = Color.Gray)
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Thanh chọn trạng thái ngang
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            items(filterTabs) { (index, label) ->
+                val isSelected = selectedFilterIndex == index
+                val chipColor = when (index) {
+                    1 -> Color(0xFF1565C0) // Xác nhận - Xanh dương
+                    2 -> Color(0xFFEF6C00) // Chuẩn bị - Cam
+                    3 -> Color(0xFF00897B) // Sẵn sàng - Xanh ngọc
+                    4 -> Color(0xFF2E7D32) // Hoàn thành - Xanh lá
+                    5 -> RedAccent         // Đã hủy - Đỏ
+                    else -> BluePrimary
+                }
+
+                FilterChip(
+                    selected = isSelected,
+                    onClick = { selectedFilterIndex = index },
+                    label = {
+                        Text(
+                            text = label,
+                            fontSize = 12.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = chipColor,
+                        selectedLabelColor = Color.White,
+                        containerColor = Color.White,
+                        labelColor = Color.DarkGray
+                    )
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
 
         if (isLoading) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = BluePrimary)
             }
-        } else if (ordersList.isEmpty()) {
+        } else if (displayedOrders.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("Chưa có đơn hàng nào", color = Color.Gray)
+                Text("Không có đơn hàng nào ở mục này", color = Color.Gray, fontSize = 14.sp)
             }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(ordersList) { order ->
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                items(displayedOrders, key = { it.id }) { order ->
+                    val statusStr = try { order.status.name } catch (e: Exception) { order.status.toString() }
+                    val (statusText, badgeBg, badgeText) = when {
+                        statusStr.contains("PLACED", ignoreCase = true) ->
+                            Triple("Chờ xác nhận", Color(0xFFFFF3E0), Color(0xFFE65100))
+                        statusStr.contains("CONFIRMED", ignoreCase = true) ->
+                            Triple("Đã xác nhận", Color(0xFFE3F2FD), Color(0xFF1565C0))
+                        statusStr.contains("PREPARING", ignoreCase = true) ->
+                            Triple("Đang chuẩn bị", Color(0xFFFFF8E1), Color(0xFFEF6C00))
+                        statusStr.contains("READY", ignoreCase = true) ->
+                            Triple("Sẵn sàng phục vụ", Color(0xFFE0F2F1), Color(0xFF00695C))
+                        statusStr.contains("COMPLETED", ignoreCase = true) || statusStr.contains("SERVED", ignoreCase = true) ->
+                            Triple("Hoàn thành", Color(0xFFE8F5E9), Color(0xFF2E7D32))
+                        statusStr.contains("CANCELLED", ignoreCase = true) ->
+                            Triple("Đã hủy", Color(0xFFFFEBEE), RedAccent)
+                        else -> Triple("Đã đặt", Color(0xFFE3F2FD), BluePrimary)
+                    }
+
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1156,27 +1262,22 @@ fun ManagerOrdersTab(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(order.tableNumber.ifBlank { "Bàn 101" }, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                    Text(order.tableNumber.ifBlank { "Bàn 01" }, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("#${order.id.takeLast(6).uppercase()}", fontSize = 11.sp, color = Color.Gray)
                                 }
 
-                                val statusStr = try { order.status.name } catch (e: Exception) { order.status.toString() }
-                                val statusText = when {
-                                    statusStr.contains("PLACED", ignoreCase = true) -> "Đã gửi"
-                                    statusStr.contains("CONFIRMED", ignoreCase = true) -> "Đã duyệt"
-                                    statusStr.contains("PREPARING", ignoreCase = true) -> "Đang nấu"
-                                    statusStr.contains("READY", ignoreCase = true) -> "Sẵn sàng"
-                                    statusStr.contains("COMPLETED", ignoreCase = true) || statusStr.contains("SERVED", ignoreCase = true) -> "Hoàn thành"
-                                    statusStr.contains("CANCELLED", ignoreCase = true) -> "Đã hủy"
-                                    else -> "Đã đặt"
-                                }
-
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
-                                    color = if (statusStr.contains("CANCELLED")) Color(0xFFFFEBEE) else Color(0xFFE3F2FD)
+                                    color = badgeBg
                                 ) {
-                                    Text(statusText, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp), color = BluePrimary)
+                                    Text(
+                                        text = statusText,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = badgeText,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
                                 }
                             }
 

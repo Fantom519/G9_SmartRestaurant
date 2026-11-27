@@ -568,3 +568,4 @@ private fun detailStatusColor(status: OrderStatus): Color {
         OrderStatus.CANCELLED -> RedAccent
     }
 }
+

@@ -30,9 +30,16 @@ import com.example.g9_smartrestaurant.ui.staff.StaffOrderDetailScreen
 import com.example.g9_smartrestaurant.ui.staff.StaffOrderHistoryScreen
 import com.google.firebase.auth.FirebaseAuth
 import com.example.g9_smartrestaurant.ui.theme.G9_SmartRestaurantTheme
+import android.graphics.Color
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(Color.WHITE, Color.WHITE)
+        )
         super.onCreate(savedInstanceState)
         setContent {
             G9_SmartRestaurantTheme {
