@@ -1,6 +1,7 @@
 package com.example.g9_smartrestaurant.ui.customer
 
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -9,6 +10,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Remove
@@ -25,6 +27,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.g9_smartrestaurant.domain.calculator.OperatingTimeProfile
+import com.example.g9_smartrestaurant.domain.calculator.SmartQueueEngine
 import com.example.g9_smartrestaurant.model.CartItem
 import com.example.g9_smartrestaurant.model.Order
 import com.example.g9_smartrestaurant.model.OrderStatus
@@ -52,6 +56,16 @@ fun CartTabContent(
     val itemList = cartItems.values.toList()
     val totalPrice = itemList.sumOf { it.menuItem.price * it.quantity }
     var isSubmitting by remember { mutableStateOf(false) }
+
+    // Tính thời gian chế biến dự kiến & kiểm tra khung giờ cao điểm
+    val cartOrderItems = remember(itemList) { itemList.map { it.toOrderItem() } }
+    val cartPrepMap = remember(itemList) {
+        itemList.associate { it.menuItem.name.trim().lowercase() to it.menuItem.prepTime.toInt() }
+    }
+    val estimatedPrepMin = remember(cartOrderItems, cartPrepMap) {
+        SmartQueueEngine.estimateItemsPrepMinutes(cartOrderItems, cartPrepMap)
+    }
+    val timeProfile = remember { SmartQueueEngine.detectOperatingProfile() }
 
     Column(
         modifier = Modifier
@@ -238,7 +252,46 @@ fun CartTabContent(
                         Text(formatter.format(totalPrice), fontSize = 18.sp, fontWeight = FontWeight.Bold, color = RedAccent)
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AccessTime,
+                            contentDescription = null,
+                            tint = BluePrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Thời gian chế biến ước tính: ~$estimatedPrepMin phút",
+                            fontSize = 12.sp,
+                            color = BluePrimary,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Banner minh bạch giờ cao điểm cho Khách hàng
+                    if (timeProfile == OperatingTimeProfile.LUNCH_PEAK || timeProfile == OperatingTimeProfile.DINNER_PEAK) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFFFFF3E0),
+                            border = BorderStroke(1.dp, Color(0xFFFFB74D)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                        ) {
+                            Text(
+                                text = "⏰ Đang trong ${timeProfile.label}: Bếp sẽ ưu tiên ra trước món nhanh để bàn bạn sớm dùng bữa.",
+                                fontSize = 12.sp,
+                                color = Color(0xFFE65100),
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
 
                     Button(
                         onClick = {
@@ -247,8 +300,9 @@ fun CartTabContent(
                             val newOrder = Order(
                                 customerId = currentUserId,
                                 tableNumber = selectedTableNumber,
-                                items = itemList.map { it.toOrderItem() },
+                                items = cartOrderItems,
                                 total = totalPrice,
+                                eta = estimatedPrepMin,
                                 status = OrderStatus.PLACED,
                                 createdAt = System.currentTimeMillis()
                             )

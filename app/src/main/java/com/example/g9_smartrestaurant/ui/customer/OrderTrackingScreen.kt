@@ -1,13 +1,15 @@
 package com.example.g9_smartrestaurant.ui.customer
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -17,10 +19,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.g9_smartrestaurant.domain.calculator.SlaAlertLevel
+import com.example.g9_smartrestaurant.domain.calculator.SmartQueueEngine
 import com.example.g9_smartrestaurant.model.Order
+import com.example.g9_smartrestaurant.repository.OrderRepository
 import com.example.g9_smartrestaurant.ui.theme.BgLight
 import com.example.g9_smartrestaurant.ui.theme.BluePrimary
-import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.delay
 import java.text.DecimalFormat
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -29,24 +34,43 @@ fun OrderTrackingScreen(
     orderId: String,
     onNavigateBack: () -> Unit
 ) {
-    val db = remember { FirebaseFirestore.getInstance() }
+    val repository = remember { OrderRepository() }
     val formatter = remember { DecimalFormat("#,###đ") }
 
     var order by remember { mutableStateOf<Order?>(null) }
+    var activeOrders by remember { mutableStateOf<List<Order>>(emptyList()) }
+    var menuPrepMap by remember { mutableStateOf(emptyMap<String, Int>()) }
     var isLoading by remember { mutableStateOf(true) }
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    // Lắng nghe Realtime trạng thái đơn hàng từ Firestore
+    // Cập nhật đồng hồ mỗi 15 giây để ETA tự điều chỉnh theo thời gian thực
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(15_000L)
+            nowMillis = System.currentTimeMillis()
+        }
+    }
+
     LaunchedEffect(orderId) {
         if (orderId.isNotBlank()) {
-            db.collection("orders").document(orderId)
-                .addSnapshotListener { snapshot, error ->
-                    isLoading = false
-                    if (error == null && snapshot != null && snapshot.exists()) {
-                        order = snapshot.toObject(Order::class.java)?.copy(id = snapshot.id)
-                    }
-                }
+            repository.observeOrderById(orderId).collect { result ->
+                order = result
+                isLoading = false
+            }
         } else {
             isLoading = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        repository.observeActiveOrders().collect { list ->
+            activeOrders = list
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        repository.observeMenuPrepTimes().collect { map ->
+            menuPrepMap = map
         }
     }
 
@@ -76,12 +100,23 @@ fun OrderTrackingScreen(
             val currentOrder = order!!
             val statusStr = try { currentOrder.status.name } catch (e: Exception) { currentOrder.status.toString() }
 
-            // Xác định bước hiện tại (1: Đã đặt, 2: Đã duyệt, 3: Đang nấu, 4: Xong món)
             val currentStep = when {
                 statusStr.contains("COMPLETED", ignoreCase = true) || statusStr.contains("SERVED", ignoreCase = true) || statusStr.contains("READY", ignoreCase = true) -> 4
                 statusStr.contains("PREPARING", ignoreCase = true) || statusStr.contains("COOKING", ignoreCase = true) -> 3
                 statusStr.contains("CONFIRMED", ignoreCase = true) -> 2
                 else -> 1
+            }
+
+            val occupiedCount = activeOrders.map { it.tableNumber }.distinct().count()
+            val etaInfo = remember(currentOrder, activeOrders, menuPrepMap, nowMillis) {
+                SmartQueueEngine.calculateCustomerOrderEta(
+                    targetOrder = currentOrder,
+                    allOrders = activeOrders,
+                    occupiedTablesCount = occupiedCount,
+                    totalTablesCount = 12,
+                    menuPrepTimeMap = menuPrepMap,
+                    nowMillis = nowMillis
+                )
             }
 
             Column(
@@ -108,7 +143,6 @@ fun OrderTrackingScreen(
 
                         Spacer(modifier = Modifier.height(20.dp))
 
-                        // Vẽ 4 bước trạng thái
                         val steps = listOf("Đã đặt", "Đã duyệt", "Đang nấu", "Xong món")
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -146,12 +180,67 @@ fun OrderTrackingScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
-                Text("Món đã gọi", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.Black)
+                // Thẻ Dự kiến hoàn thành thông minh (Dynamic ETA & SLA)
+                val etaCardColor = when {
+                    currentStep == 4 -> Color(0xFFE8F5E9)
+                    etaInfo.slaLevel == SlaAlertLevel.OVERDUE -> Color(0xFFFFEBEE)
+                    etaInfo.slaLevel == SlaAlertLevel.WARNING_80 -> Color(0xFFFFF3E0)
+                    else -> Color(0xFFE3F2FD)
+                }
+                val etaAccentColor = when {
+                    currentStep == 4 -> Color(0xFF2E7D32)
+                    etaInfo.slaLevel == SlaAlertLevel.OVERDUE -> Color(0xFFC62828)
+                    etaInfo.slaLevel == SlaAlertLevel.WARNING_80 -> Color(0xFFE65100)
+                    else -> BluePrimary
+                }
+
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = etaCardColor),
+                    border = BorderStroke(1.dp, etaAccentColor.copy(alpha = 0.3f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AccessTime,
+                            contentDescription = null,
+                            tint = etaAccentColor,
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (currentStep == 4) {
+                                    "Hoàn tất phục vụ"
+                                } else {
+                                    "Dự kiến hoàn thành: ~${etaInfo.estimatedRemainingMinutes} phút"
+                                },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = etaAccentColor
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = etaInfo.statusMessage,
+                                fontSize = 12.sp,
+                                color = Color(0xFF334155),
+                                lineHeight = 16.sp
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Text("Món đã gọi & Tiến độ từng món", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color.Black)
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Danh sách món ăn chi tiết
+                // Danh sách món ăn kèm trạng thái hoàn thành từng đợt
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = Color.White),
@@ -162,7 +251,10 @@ fun OrderTrackingScreen(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(currentOrder.items) { item ->
+                        itemsIndexed(currentOrder.items) { index, item ->
+                            val isItemReady = currentStep == 4 ||
+                                    currentOrder.readyItemKeys.contains("${currentOrder.id}_$index")
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -173,6 +265,19 @@ fun OrderTrackingScreen(
                                     if (item.notes.isNotBlank()) {
                                         Text("Ghi chú: ${item.notes}", fontSize = 12.sp, color = Color.Gray)
                                     }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = if (isItemReady) Color(0xFFE8F5E9) else Color(0xFFF1F5F9)
+                                    ) {
+                                        Text(
+                                            text = if (isItemReady) "✓ Đã xong món" else if (currentStep >= 3) "Đang chế biến" else "Đang chờ bếp",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isItemReady) Color(0xFF2E7D32) else Color(0xFF64748B),
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
                                 }
                                 Text(formatter.format(item.price * item.quantity), fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             }
@@ -182,7 +287,6 @@ fun OrderTrackingScreen(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Khối Tổng thanh toán
                 Card(
                     shape = RoundedCornerShape(16.dp),
                     colors = CardDefaults.cardColors(containerColor = Color.White),
