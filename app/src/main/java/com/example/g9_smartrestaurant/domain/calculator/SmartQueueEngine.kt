@@ -4,13 +4,15 @@ import com.example.g9_smartrestaurant.model.Order
 import com.example.g9_smartrestaurant.model.OrderItem
 import com.example.g9_smartrestaurant.model.OrderStatus
 import java.util.Calendar
+import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * Hồ sơ vận hành theo khung giờ kinh doanh (09:00 - 22:00)
+ * Hồ sơ vận hành theo khung giờ kinh doanh (08:00 - 22:00)
  */
 enum class OperatingTimeProfile(val label: String, val description: String) {
     PRE_PEAK_PREP(
@@ -81,12 +83,39 @@ data class SystemLoadReport(
     val recent15MinOrders: Int
 )
 
+data class BatchNoteDetail(
+    val tableLabel: String,
+    val quantity: Int,
+    val note: String
+)
+
 data class DishBatchSuggestion(
     val dishName: String,
     val totalQuantity: Int,
     val orderCount: Int,
     val tableLabels: List<String>,
-    val estimatedPrepMinutes: Int
+    val estimatedPrepMinutes: Int,
+    val standardQuantity: Int = totalQuantity,
+    val specialNotes: List<BatchNoteDetail> = emptyList(),
+    val hasSpecialNotes: Boolean = false,
+    val canBatchCookSafely: Boolean = true,
+    val normalizedNoteKey: String = ""
+)
+
+data class ReverseBatchCandidate(
+    val dishName: String,
+    val activeQuantity: Int,
+    val activeOrderCount: Int,
+    val estimatedPrepMinutes: Int,
+    val estimatedMinutesSaved: Int,
+    val tableLabels: List<String>
+)
+
+data class KitchenConciergeContext(
+    val loadReport: SystemLoadReport,
+    val reverseBatchCandidates: List<ReverseBatchCandidate>,
+    val fastDishMaxPrepMinutes: Int,
+    val shouldPromoteFastDishes: Boolean
 )
 
 data class KitchenWaveTask(
@@ -101,7 +130,10 @@ data class KitchenWaveTask(
     val waitMinutes: Int,
     val burnRate: Double,
     val slaLevel: SlaAlertLevel,
-    val reasonBadges: List<String> // VD: ["Món đầu cho bàn", "Gom mẻ", "Sắp trễ hẹn"]
+    val reasonBadges: List<String>,
+    val itemKeys: List<String> = emptyList(),
+    val hasSpecialNotes: Boolean = false,
+    val specialNoteSummaries: List<String> = emptyList()
 )
 
 data class CustomerOrderEtaInfo(
@@ -112,12 +144,14 @@ data class CustomerOrderEtaInfo(
     val burnRate: Double,
     val slaLevel: SlaAlertLevel,
     val statusMessage: String,
-    val isPeakHour: Boolean
+    val isPeakHour: Boolean,
+    val remainingDishCount: Int = 0,
+    val queuePosition: Int = 0
 )
 
 data class HourlyTrafficStat(
-    val hour: Int,                 // 9..21
-    val label: String,             // "11:00"
+    val hour: Int,                 // 8..21 (tương ứng 08:00 - 22:00)
+    val label: String,             // "08:00" .. "21:00"
     val orderCount: Int,
     val dishCount: Int,
     val isPeakHour: Boolean
@@ -139,8 +173,41 @@ object SmartQueueEngine {
         }.timeInMillis
     }
 
+    private fun normalizeNote(note: String): String {
+        return note.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+    }
+
+    private fun lookupPrepTime(dishName: String, menuPrepTimeMap: Map<String, Int>): Int {
+        val trimmed = dishName.trim()
+        return menuPrepTimeMap[trimmed.lowercase(Locale.ROOT)]
+            ?: menuPrepTimeMap[trimmed]
+            ?: DEFAULT_DISH_PREP_MIN
+    }
+
+    private fun tableSortKey(label: String): Int {
+        return label.filter { it.isDigit() }.toIntOrNull() ?: Int.MAX_VALUE
+    }
+
+    private fun getUnservedIndexedItems(
+        order: Order,
+        externalReadyKeys: Set<String>
+    ): List<Pair<Int, OrderItem>> {
+        val combinedReadyKeys = order.readyItemKeys.toSet() + externalReadyKeys
+        return order.items.mapIndexedNotNull { idx, item ->
+            val key = "${order.id}_$idx"
+            if (combinedReadyKeys.contains(key)) null else idx to item
+        }
+    }
+
+    private fun calculateMeanPlusStdDev(values: List<Double>): Double {
+        if (values.isEmpty()) return 0.0
+        val mean = values.average()
+        val variance = values.map { (it - mean) * (it - mean) }.average()
+        return mean + sqrt(variance)
+    }
+
     /**
-     * 1. Xác định hồ sơ khung giờ hiện tại (09:00 - 22:00)
+     * 1. Xác định hồ sơ khung giờ hiện tại (08:00 - 22:00)
      */
     fun detectOperatingProfile(nowMillis: Long = System.currentTimeMillis()): OperatingTimeProfile {
         val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
@@ -165,6 +232,7 @@ object SmartQueueEngine {
 
     /**
      * 2. Chẩn đoán tải hệ thống & nguyên nhân nghẽn TRONG NGÀY (Quy mô 20 bàn)
+     * Chỉ tính trên các món chưa đánh dấu hoàn thành (readyItemKeys).
      */
     fun diagnoseSystemLoad(
         orders: List<Order>,
@@ -172,7 +240,8 @@ object SmartQueueEngine {
         totalTablesCount: Int = 20,
         menuPrepTimeMap: Map<String, Int> = emptyMap(),
         kitchenStations: Int = 2,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        readyItemKeys: Set<String> = emptySet()
     ): SystemLoadReport {
         val profile = detectOperatingProfile(nowMillis)
         val startOfDay = getStartOfDayMillis(nowMillis)
@@ -180,19 +249,23 @@ object SmartQueueEngine {
         // Chỉ tính các đơn ĐÃ XÁC NHẬN chuyển xuống bếp trong ngày hôm nay
         val todayOrders = orders.filter { it.createdAt >= startOfDay }
         val activeOrders = todayOrders.filter {
-            it.status == OrderStatus.CONFIRMED ||
-                    it.status == OrderStatus.PREPARING
+            it.status == OrderStatus.CONFIRMED || it.status == OrderStatus.PREPARING
         }
 
-        val totalDishes = activeOrders.sumOf { order -> order.items.sumOf { it.quantity } }
-        val totalWorkMinutes = activeOrders.sumOf { order ->
-            estimateOrderRawPrepMinutes(order, menuPrepTimeMap)
+        val pendingByOrder = activeOrders.mapNotNull { order ->
+            val unservedItems = getUnservedIndexedItems(order, readyItemKeys).map { it.second }
+            if (unservedItems.isEmpty()) null else order to unservedItems
+        }
+
+        val totalDishes = pendingByOrder.sumOf { (_, items) -> items.sumOf { it.quantity } }
+        val totalWorkMinutes = pendingByOrder.sumOf { (_, items) ->
+            estimateItemsPrepMinutes(items, menuPrepTimeMap)
         }
 
         val safeStations = max(1, kitchenStations)
         val backlogMinutes = ceil(totalWorkMinutes.toDouble() / safeStations).toInt()
-        val avgMinutesPerOrder = if (activeOrders.isNotEmpty()) {
-            (totalWorkMinutes.toDouble() / activeOrders.size).roundToInt()
+        val avgMinutesPerOrder = if (pendingByOrder.isNotEmpty()) {
+            (totalWorkMinutes.toDouble() / pendingByOrder.size).roundToInt()
         } else 0
 
         val safeTotalTables = max(1, totalTablesCount)
@@ -222,7 +295,7 @@ object SmartQueueEngine {
         return SystemLoadReport(
             timeProfile = profile,
             diagnosis = diagnosis,
-            activeOrderCount = activeOrders.size,
+            activeOrderCount = pendingByOrder.size,
             totalPendingDishes = totalDishes,
             estimatedBacklogMinutes = backlogMinutes,
             tableOccupancyPercent = occupancyPercent,
@@ -232,7 +305,7 @@ object SmartQueueEngine {
     }
 
     /**
-     * 3. Gợi ý gom mẻ nấu cho Phòng bếp (Dish Batching)
+     * 3. Gợi ý gom mẻ nấu cho Phòng bếp (Dish Batching) có tách & cảnh báo ghi chú đặc biệt.
      */
     fun extractBatchSuggestions(
         orders: List<Order>,
@@ -246,47 +319,180 @@ object SmartQueueEngine {
         data class Accumulator(
             val displayName: String,
             var totalQty: Int = 0,
+            var standardQty: Int = 0,
             val tables: MutableSet<String> = mutableSetOf(),
             val orderIds: MutableSet<String> = mutableSetOf(),
+            val normalizedNotes: MutableSet<String> = mutableSetOf(),
+            val specialNoteDetails: MutableList<BatchNoteDetail> = mutableListOf(),
             var prepTime: Int = DEFAULT_DISH_PREP_MIN
         )
 
         val map = mutableMapOf<String, Accumulator>()
 
         activeOrders.forEach { order ->
-            order.items.forEachIndexed { idx, item ->
-                val itemKey = "${order.id}_$idx"
-                if (!readyItemKeys.contains(itemKey)) {
-                    val normKey = item.name.trim().lowercase()
-                    val prep = menuPrepTimeMap[normKey] ?: DEFAULT_DISH_PREP_MIN
-                    val acc = map.getOrPut(normKey) {
-                        Accumulator(displayName = item.name.trim(), prepTime = prep)
-                    }
-                    acc.totalQty += item.quantity
-                    acc.tables.add(order.tableNumber.ifBlank { "Bàn ?" })
-                    acc.orderIds.add(order.id)
+            val tableLabel = order.tableNumber.ifBlank { "Bàn ?" }
+            val unservedItems = getUnservedIndexedItems(order, readyItemKeys)
+
+            unservedItems.forEach { (_, item) ->
+                val normName = item.name.trim().lowercase(Locale.ROOT)
+                val prep = lookupPrepTime(item.name, menuPrepTimeMap)
+                val rawNote = item.notes.trim()
+                val normNote = normalizeNote(rawNote)
+
+                val acc = map.getOrPut(normName) {
+                    Accumulator(displayName = item.name.trim(), prepTime = prep)
+                }
+                acc.totalQty += item.quantity
+                acc.tables.add(tableLabel)
+                acc.orderIds.add(order.id)
+                acc.normalizedNotes.add(normNote)
+
+                if (normNote.isEmpty()) {
+                    acc.standardQty += item.quantity
+                } else {
+                    acc.specialNoteDetails.add(
+                        BatchNoteDetail(
+                            tableLabel = tableLabel,
+                            quantity = item.quantity,
+                            note = rawNote
+                        )
+                    )
                 }
             }
         }
 
         return map.values
             .filter { it.orderIds.size >= 2 && it.totalQty >= 2 }
-            .map {
+            .map { acc ->
+                val hasSpecial = acc.specialNoteDetails.isNotEmpty()
+                // An toàn để nấu chung 1 mẻ khi mọi phần đều không có ghi chú hoặc cùng 1 ghi chú giống hệt
+                val canCookSafely = acc.normalizedNotes.size <= 1
+                val sharedNoteKey = if (canCookSafely) acc.normalizedNotes.firstOrNull().orEmpty() else ""
+
                 DishBatchSuggestion(
-                    dishName = it.displayName,
-                    totalQuantity = it.totalQty,
-                    orderCount = it.orderIds.size,
-                    tableLabels = it.tables.toList(),
-                    estimatedPrepMinutes = it.prepTime
+                    dishName = acc.displayName,
+                    totalQuantity = acc.totalQty,
+                    orderCount = acc.orderIds.size,
+                    tableLabels = acc.tables.sortedBy { tableSortKey(it) },
+                    estimatedPrepMinutes = acc.prepTime,
+                    standardQuantity = acc.standardQty,
+                    specialNotes = acc.specialNoteDetails,
+                    hasSpecialNotes = hasSpecial,
+                    canBatchCookSafely = canCookSafely,
+                    normalizedNoteKey = sharedNoteKey
                 )
             }
-            .sortedByDescending { it.totalQuantity }
+            .sortedWith(
+                compareByDescending<DishBatchSuggestion> { it.canBatchCookSafely }
+                    .thenByDescending { it.totalQuantity }
+            )
+    }
+
+    /**
+     * 3b. Dữ liệu Gom mẻ ngược (Reverse Batching) cho AI Concierge:
+     * Lấy các món chuẩn (không ghi chú riêng) đang có ở bếp (kể cả mới 1 đơn) để gợi ý khách đặt theo.
+     */
+    fun extractReverseBatchCandidates(
+        orders: List<Order>,
+        menuPrepTimeMap: Map<String, Int> = emptyMap(),
+        readyItemKeys: Set<String> = emptySet(),
+        limit: Int = 5
+    ): List<ReverseBatchCandidate> {
+        val activeOrders = orders.filter {
+            it.status == OrderStatus.CONFIRMED || it.status == OrderStatus.PREPARING
+        }
+
+        data class CandidateAcc(
+            val displayName: String,
+            var qty: Int = 0,
+            val orderIds: MutableSet<String> = mutableSetOf(),
+            val tables: MutableSet<String> = mutableSetOf(),
+            val prepTime: Int
+        )
+
+        val map = mutableMapOf<String, CandidateAcc>()
+
+        activeOrders.forEach { order ->
+            val tableLabel = order.tableNumber.ifBlank { "Bàn ?" }
+            getUnservedIndexedItems(order, readyItemKeys).forEach { (_, item) ->
+                if (normalizeNote(item.notes).isNotEmpty()) return@forEach
+
+                val normName = item.name.trim().lowercase(Locale.ROOT)
+                val prep = lookupPrepTime(item.name, menuPrepTimeMap)
+                val acc = map.getOrPut(normName) {
+                    CandidateAcc(displayName = item.name.trim(), prepTime = prep)
+                }
+                acc.qty += item.quantity
+                acc.orderIds.add(order.id)
+                acc.tables.add(tableLabel)
+            }
+        }
+
+        return map.values
+            .map { acc ->
+                val saved = if (acc.prepTime <= 2) {
+                    1
+                } else {
+                    (acc.prepTime * 0.45).roundToInt().coerceIn(1, acc.prepTime - 1)
+                }
+                ReverseBatchCandidate(
+                    dishName = acc.displayName,
+                    activeQuantity = acc.qty,
+                    activeOrderCount = acc.orderIds.size,
+                    estimatedPrepMinutes = acc.prepTime,
+                    estimatedMinutesSaved = saved,
+                    tableLabels = acc.tables.sortedBy { tableSortKey(it) }
+                )
+            }
+            .sortedWith(
+                compareByDescending<ReverseBatchCandidate> { it.activeOrderCount }
+                    .thenByDescending { it.activeQuantity }
+                    .thenByDescending { it.estimatedMinutesSaved }
+            )
+            .take(max(1, limit))
+    }
+
+    /**
+     * 3c. Đóng gói ngữ cảnh tải bếp theo thời gian thực để cung cấp cho AI Concierge (Chặng 3).
+     */
+    fun buildConciergeContext(
+        orders: List<Order>,
+        occupiedTablesCount: Int,
+        totalTablesCount: Int = 20,
+        menuPrepTimeMap: Map<String, Int> = emptyMap(),
+        kitchenStations: Int = 2,
+        nowMillis: Long = System.currentTimeMillis(),
+        readyItemKeys: Set<String> = emptySet()
+    ): KitchenConciergeContext {
+        val loadReport = diagnoseSystemLoad(
+            orders = orders,
+            occupiedTablesCount = occupiedTablesCount,
+            totalTablesCount = totalTablesCount,
+            menuPrepTimeMap = menuPrepTimeMap,
+            kitchenStations = kitchenStations,
+            nowMillis = nowMillis,
+            readyItemKeys = readyItemKeys
+        )
+        val fastThreshold = when (loadReport.diagnosis) {
+            BottleneckDiagnosis.CRITICAL_DUAL -> 8
+            BottleneckDiagnosis.HIGH_COMPLEXITY -> 10
+            BottleneckDiagnosis.HIGH_TRAFFIC -> 12
+            BottleneckDiagnosis.NORMAL -> 15
+        }
+        return KitchenConciergeContext(
+            loadReport = loadReport,
+            reverseBatchCandidates = extractReverseBatchCandidates(orders, menuPrepTimeMap, readyItemKeys),
+            fastDishMaxPrepMinutes = fastThreshold,
+            shouldPromoteFastDishes = loadReport.diagnosis != BottleneckDiagnosis.NORMAL ||
+                    loadReport.estimatedBacklogMinutes >= 20
+        )
     }
 
     /**
      * 4. Xây dựng hàng đợi thông minh cho Bếp:
      * - Chia đợt (Wave 1: First-Bite vs Wave 2: Món chính) cho đơn lớn
-     * - Tính điểm ưu tiên động (Khai màn + Chống chờ lâu Aging + Đơn nhanh + Gom mẻ + Giải cứu SLA)
+     * - Tính điểm ưu tiên động (Khai màn + Aging + Đơn nhanh + Gom mẻ + Giải cứu SLA)
+     * - SLA tính từ confirmedAt (fallback createdAt với đơn cũ)
      */
     fun buildSmartKitchenQueue(
         orders: List<Order>,
@@ -295,9 +501,8 @@ object SmartQueueEngine {
         nowMillis: Long = System.currentTimeMillis()
     ): List<KitchenWaveTask> {
         val profile = detectOperatingProfile(nowMillis)
-        val batchNames = extractBatchSuggestions(orders, menuPrepTimeMap, readyItemKeys)
-            .map { it.dishName.lowercase() }
-            .toSet()
+        val batchMap = extractBatchSuggestions(orders, menuPrepTimeMap, readyItemKeys)
+            .associateBy { it.dishName.trim().lowercase(Locale.ROOT) }
 
         val activeOrders = orders.filter {
             it.status == OrderStatus.CONFIRMED || it.status == OrderStatus.PREPARING
@@ -306,23 +511,16 @@ object SmartQueueEngine {
         val tasks = mutableListOf<KitchenWaveTask>()
 
         activeOrders.forEach { order ->
-            val unservedItems = mutableListOf<Pair<Int, OrderItem>>()
-            var alreadyReadyCount = 0
-
-            order.items.forEachIndexed { idx, item ->
-                val key = "${order.id}_$idx"
-                if (readyItemKeys.contains(key)) {
-                    alreadyReadyCount += item.quantity
-                } else {
-                    unservedItems.add(idx to item)
-                }
-            }
-
+            val unservedItems = getUnservedIndexedItems(order, readyItemKeys)
             if (unservedItems.isEmpty()) return@forEach
 
             val totalOrderQty = order.items.sumOf { it.quantity }
+            val unservedQty = unservedItems.sumOf { it.second.quantity }
+            val alreadyReadyCount = max(0, totalOrderQty - unservedQty)
+
             val totalOrderPrep = estimateOrderRawPrepMinutes(order, menuPrepTimeMap)
-            val waitMinutes = max(0, ((nowMillis - order.createdAt) / 60_000L).toInt())
+            val kitchenStartMillis = order.confirmedAt.takeIf { it > 0L } ?: order.createdAt
+            val waitMinutes = max(0, ((nowMillis - kitchenStartMillis) / 60_000L).toInt())
 
             val expectedTotalMin = max(8, (totalOrderPrep * 1.15).roundToInt())
             val burnRate = waitMinutes.toDouble() / expectedTotalMin
@@ -338,68 +536,65 @@ object SmartQueueEngine {
             if (isLargeOrder && unservedItems.size >= 2) {
                 // Sắp xếp món theo thời gian nấu tăng dần để chọn món khai màn (First-Bite)
                 val sortedByPrep = unservedItems.sortedBy { (_, item) ->
-                    menuPrepTimeMap[item.name.trim().lowercase()] ?: DEFAULT_DISH_PREP_MIN
+                    lookupPrepTime(item.name, menuPrepTimeMap)
                 }
 
-                // Tách món nhanh nhất vào Đợt 1
-                val wave1Items = sortedByPrep.take(1).map { it.second }
-                val wave2Items = sortedByPrep.drop(1).map { it.second }
+                val wave1Indexed = sortedByPrep.take(1)
+                val wave2Indexed = sortedByPrep.drop(1)
 
                 tasks.add(
                     createWaveTask(
                         order = order,
                         waveNumber = 1,
                         waveTitle = if (alreadyReadyCount == 0) "Đợt 1: Lên món đầu" else "Đợt 1: Ra tiếp món nhanh",
-                        items = wave1Items,
+                        indexedItems = wave1Indexed,
                         menuPrepTimeMap = menuPrepTimeMap,
                         hasZeroServedDishes = (alreadyReadyCount == 0),
                         waitMinutes = waitMinutes,
                         burnRate = burnRate,
                         slaLevel = slaLevel,
-                        batchNames = batchNames,
+                        batchMap = batchMap,
                         profile = profile
                     )
                 )
 
-                if (wave2Items.isNotEmpty()) {
+                if (wave2Indexed.isNotEmpty()) {
                     tasks.add(
                         createWaveTask(
                             order = order,
                             waveNumber = 2,
                             waveTitle = "Đợt 2: Món chính còn lại",
-                            items = wave2Items,
+                            indexedItems = wave2Indexed,
                             menuPrepTimeMap = menuPrepTimeMap,
                             hasZeroServedDishes = false,
                             waitMinutes = waitMinutes,
                             burnRate = burnRate,
                             slaLevel = slaLevel,
-                            batchNames = batchNames,
+                            batchMap = batchMap,
                             profile = profile
                         )
                     )
                 }
             } else {
-                // Đơn nhỏ / tiêu chuẩn -> giữ nguyên 1 đợt
                 val title = if (totalOrderPrep <= 8) "Đơn nhanh" else "Đơn tiêu chuẩn"
                 tasks.add(
                     createWaveTask(
                         order = order,
                         waveNumber = 1,
                         waveTitle = title,
-                        items = unservedItems.map { it.second },
+                        indexedItems = unservedItems,
                         menuPrepTimeMap = menuPrepTimeMap,
                         hasZeroServedDishes = (alreadyReadyCount == 0),
                         waitMinutes = waitMinutes,
                         burnRate = burnRate,
                         slaLevel = slaLevel,
-                        batchNames = batchNames,
+                        batchMap = batchMap,
                         profile = profile
                     )
                 )
             }
         }
 
-        // Sắp xếp giảm dần theo Điểm ưu tiên động
         return tasks.sortedWith(
             compareByDescending<KitchenWaveTask> { it.priorityScore }
                 .thenByDescending { it.waitMinutes }
@@ -410,19 +605,20 @@ object SmartQueueEngine {
         order: Order,
         waveNumber: Int,
         waveTitle: String,
-        items: List<OrderItem>,
+        indexedItems: List<Pair<Int, OrderItem>>,
         menuPrepTimeMap: Map<String, Int>,
         hasZeroServedDishes: Boolean,
         waitMinutes: Int,
         burnRate: Double,
         slaLevel: SlaAlertLevel,
-        batchNames: Set<String>,
+        batchMap: Map<String, DishBatchSuggestion>,
         profile: OperatingTimeProfile
     ): KitchenWaveTask {
+        val items = indexedItems.map { it.second }
+        val itemKeys = indexedItems.map { "${order.id}_${it.first}" }
         val badges = mutableListOf<String>()
         val wavePrep = estimateItemsPrepMinutes(items, menuPrepTimeMap)
 
-        // Trọng số theo khung giờ
         val firstBiteWeight = if (profile == OperatingTimeProfile.DINNER_PEAK) 60 else 50
         val agingPerMin = if (profile == OperatingTimeProfile.DINNER_PEAK) 4 else 3
         val shortJobBonus = if (profile == OperatingTimeProfile.LUNCH_PEAK) 25 else 20
@@ -445,11 +641,24 @@ object SmartQueueEngine {
             if (!badges.contains("Món đầu cho bàn")) badges.add("Nấu nhanh")
         }
 
-        // 4. Điểm gom mẻ trùng món
-        val hasBatchableDish = items.any { batchNames.contains(it.name.trim().lowercase()) }
-        if (hasBatchableDish) {
+        // 4. Điểm gom mẻ trùng món (kèm phân biệt ghi chú riêng)
+        val matchingBatches = items.mapNotNull { batchMap[it.name.trim().lowercase(Locale.ROOT)] }
+        if (matchingBatches.isNotEmpty()) {
             score += batchBonus
-            badges.add("Gom mẻ")
+            if (matchingBatches.any { !it.canBatchCookSafely }) {
+                badges.add("Gom mẻ (lưu ý ghi chú)")
+            } else {
+                badges.add("Gom mẻ")
+            }
+        }
+
+        // 4b. Cảnh báo món có ghi chú đặc biệt
+        val specialNoteSummaries = items.mapNotNull { item ->
+            val note = item.notes.trim()
+            if (note.isNotEmpty()) "${item.name.trim()}: $note" else null
+        }
+        if (specialNoteSummaries.isNotEmpty()) {
+            badges.add("Có ghi chú riêng")
         }
 
         // 5. Điểm giải cứu SLA sắp trễ / quá hạn
@@ -482,12 +691,17 @@ object SmartQueueEngine {
             waitMinutes = waitMinutes,
             burnRate = burnRate,
             slaLevel = slaLevel,
-            reasonBadges = badges
+            reasonBadges = badges,
+            itemKeys = itemKeys,
+            hasSpecialNotes = specialNoteSummaries.isNotEmpty(),
+            specialNoteSummaries = specialNoteSummaries
         )
     }
 
     /**
      * 5. Tính ETA động & Trạng thái SLA cho từng đơn hàng (Hiển thị phía Khách hàng)
+     * - Tính tải thực còn lại của cả đơn xếp trước lẫn chính đơn hiện tại dựa trên readyItemKeys.
+     * - Hỗ trợ đầy đủ trạng thái SERVED / COMPLETED / CANCELLED.
      */
     fun calculateCustomerOrderEta(
         targetOrder: Order,
@@ -496,7 +710,8 @@ object SmartQueueEngine {
         totalTablesCount: Int = 20,
         menuPrepTimeMap: Map<String, Int> = emptyMap(),
         kitchenStations: Int = 2,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        readyItemKeys: Set<String> = emptySet()
     ): CustomerOrderEtaInfo {
         val startOfDay = getStartOfDayMillis(nowMillis)
         val loadReport = diagnoseSystemLoad(
@@ -505,14 +720,16 @@ object SmartQueueEngine {
             totalTablesCount = totalTablesCount,
             menuPrepTimeMap = menuPrepTimeMap,
             kitchenStations = kitchenStations,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            readyItemKeys = readyItemKeys
         )
 
         val ownPrep = estimateOrderRawPrepMinutes(targetOrder, menuPrepTimeMap)
         val elapsedMinutes = max(0, ((nowMillis - targetOrder.createdAt) / 60_000L).toInt())
+        val isPeakNow = loadReport.diagnosis != BottleneckDiagnosis.NORMAL
 
-        if (targetOrder.status == OrderStatus.READY || targetOrder.status == OrderStatus.COMPLETED) {
-            return CustomerOrderEtaInfo(
+        when (targetOrder.status) {
+            OrderStatus.READY -> return CustomerOrderEtaInfo(
                 orderId = targetOrder.id,
                 estimatedRemainingMinutes = 0,
                 initialExpectedMinutes = ownPrep,
@@ -520,18 +737,72 @@ object SmartQueueEngine {
                 burnRate = 0.0,
                 slaLevel = SlaAlertLevel.ON_TRACK,
                 statusMessage = "Món ăn của bạn đã sẵn sàng!",
-                isPeakHour = loadReport.diagnosis != BottleneckDiagnosis.NORMAL
+                isPeakHour = isPeakNow,
+                remainingDishCount = 0,
+                queuePosition = 0
             )
+
+            OrderStatus.SERVED -> return CustomerOrderEtaInfo(
+                orderId = targetOrder.id,
+                estimatedRemainingMinutes = 0,
+                initialExpectedMinutes = ownPrep,
+                elapsedMinutes = elapsedMinutes,
+                burnRate = 0.0,
+                slaLevel = SlaAlertLevel.ON_TRACK,
+                statusMessage = "Món ăn đã được phục vụ — chúc bạn ngon miệng!",
+                isPeakHour = isPeakNow,
+                remainingDishCount = 0,
+                queuePosition = 0
+            )
+
+            OrderStatus.COMPLETED -> return CustomerOrderEtaInfo(
+                orderId = targetOrder.id,
+                estimatedRemainingMinutes = 0,
+                initialExpectedMinutes = ownPrep,
+                elapsedMinutes = elapsedMinutes,
+                burnRate = 0.0,
+                slaLevel = SlaAlertLevel.ON_TRACK,
+                statusMessage = "Đơn hàng đã thanh toán hoàn tất. Cảm ơn bạn!",
+                isPeakHour = isPeakNow,
+                remainingDishCount = 0,
+                queuePosition = 0
+            )
+
+            OrderStatus.CANCELLED -> return CustomerOrderEtaInfo(
+                orderId = targetOrder.id,
+                estimatedRemainingMinutes = 0,
+                initialExpectedMinutes = ownPrep,
+                elapsedMinutes = elapsedMinutes,
+                burnRate = 0.0,
+                slaLevel = SlaAlertLevel.ON_TRACK,
+                statusMessage = "Đơn hàng đã bị hủy.",
+                isPeakHour = isPeakNow,
+                remainingDishCount = 0,
+                queuePosition = 0
+            )
+
+            else -> Unit
         }
 
-        // Tổng thời gian các đơn trong ngày đặt trước đang chờ xử lý
+        // Chỉ tính thời gian còn lại của các món chưa xong trong các đơn xếp trước
         val aheadOrders = allOrders.filter {
             it.id != targetOrder.id &&
                     it.createdAt >= startOfDay &&
-                    (it.status == OrderStatus.PLACED || it.status == OrderStatus.CONFIRMED || it.status == OrderStatus.PREPARING) &&
-                    it.createdAt < targetOrder.createdAt
+                    (it.status == OrderStatus.PLACED ||
+                            it.status == OrderStatus.CONFIRMED ||
+                            it.status == OrderStatus.PREPARING) &&
+                    (it.createdAt < targetOrder.createdAt ||
+                            (it.createdAt == targetOrder.createdAt && it.id < targetOrder.id))
         }
-        val aheadWorkMinutes = aheadOrders.sumOf { estimateOrderRawPrepMinutes(it, menuPrepTimeMap) }
+        val aheadWorkMinutes = aheadOrders.sumOf { order ->
+            val unservedAhead = getUnservedIndexedItems(order, readyItemKeys).map { it.second }
+            if (unservedAhead.isEmpty()) 0 else estimateItemsPrepMinutes(unservedAhead, menuPrepTimeMap)
+        }
+
+        val unservedTarget = getUnservedIndexedItems(targetOrder, readyItemKeys).map { it.second }
+        val remainingDishCount = unservedTarget.sumOf { it.quantity }
+        val remainingOwnPrep = if (unservedTarget.isEmpty()) 0 else estimateItemsPrepMinutes(unservedTarget, menuPrepTimeMap)
+
         val safeStations = max(1, kitchenStations)
         val queueDelay = (aheadWorkMinutes.toDouble() / safeStations) * loadReport.diagnosis.rushMultiplier
 
@@ -544,23 +815,27 @@ object SmartQueueEngine {
             else -> SlaAlertLevel.ON_TRACK
         }
 
-        // Không bao giờ để đồng hồ đứng yên ở 0 phút khi món chưa xong
+        // Giảm ngay ETA nếu món nặng đã xong hoặc các đơn phía trước đã hoàn tất
         val remainingMinutes = when {
-            slaLevel == SlaAlertLevel.OVERDUE -> max(3, ceil(ownPrep * 0.35).toInt())
-            else -> max(2, initialExpected - elapsedMinutes)
+            unservedTarget.isEmpty() -> 1
+            slaLevel == SlaAlertLevel.OVERDUE -> max(3, ceil(remainingOwnPrep * 0.35).toInt())
+            else -> min(
+                max(2, initialExpected - elapsedMinutes),
+                max(2, ceil(queueDelay + remainingOwnPrep).toInt())
+            )
         }
 
-        val statusMessage = when (slaLevel) {
-            SlaAlertLevel.OVERDUE ->
+        val statusMessage = when {
+            unservedTarget.isEmpty() ->
+                "Bếp đang kiểm tra và chuyển món ra bàn bạn (~1 phút nữa)."
+            slaLevel == SlaAlertLevel.OVERDUE ->
                 "Bếp đang ưu tiên hoàn tất khâu cuối cho bàn bạn (dự kiến thêm ~$remainingMinutes phút)."
-            SlaAlertLevel.WARNING_80 ->
+            slaLevel == SlaAlertLevel.WARNING_80 ->
                 "Món ăn của bạn đang được đẩy lên đầu hàng đợi, dự kiến xong trong ~$remainingMinutes phút."
-            SlaAlertLevel.ON_TRACK ->
-                if (loadReport.diagnosis != BottleneckDiagnosis.NORMAL) {
-                    "Nhà hàng đang trong khung giờ cao điểm — Dự kiến hoàn thành sau ~$remainingMinutes phút."
-                } else {
-                    "Đơn hàng đang được chế biến đúng tiến độ (~$remainingMinutes phút nữa)."
-                }
+            isPeakNow ->
+                "Nhà hàng đang trong khung giờ cao điểm — dự kiến hoàn thành sau ~$remainingMinutes phút."
+            else ->
+                "Đơn hàng đang được chế biến đúng tiến độ (~$remainingMinutes phút nữa)."
         }
 
         return CustomerOrderEtaInfo(
@@ -571,13 +846,15 @@ object SmartQueueEngine {
             burnRate = burnRate,
             slaLevel = slaLevel,
             statusMessage = statusMessage,
-            isPeakHour = loadReport.diagnosis != BottleneckDiagnosis.NORMAL
+            isPeakHour = isPeakNow,
+            remainingDishCount = remainingDishCount,
+            queuePosition = aheadOrders.size + 1
         )
     }
 
     /**
-     * 6. Phân tích biểu đồ lưu lượng theo khung giờ TRONG NGÀY (09:00 - 22:00) cho Manager
-     * Ngưỡng cao điểm thực tế (20 bàn): >= 8 đơn/giờ hoặc >= 40 món/giờ
+     * 6. Phân tích biểu đồ lưu lượng theo khung giờ TRONG NGÀY (08:00 - 22:00) cho Manager.
+     * Ngưỡng cao điểm thực tế (20 bàn): >= 8 đơn/giờ hoặc >= 40 món/giờ.
      */
     fun analyzeHourlyTraffic(
         orders: List<Order>,
@@ -604,17 +881,11 @@ object SmartQueueEngine {
             }
         }
 
-        // Xét khung giờ hoạt động từ 09:00 đến 21:59 (9..21)
-        val activeHours = (9..21).toList()
-        val values = activeHours.map { hourlyCounts[it].toDouble() }
-        val mean = if (values.isNotEmpty()) values.average() else 0.0
-        val variance = if (values.isNotEmpty()) {
-            values.map { (it - mean) * (it - mean) }.average()
-        } else 0.0
-        val stdDev = sqrt(variance)
-        val dynamicThreshold = mean + stdDev
+        // 08:00 đến 21:59 (hiển thị 14 cột: 08:00-09:00 ... 21:00-22:00)
+        val activeHours = (8..21).toList()
+        val orderDynamicThreshold = calculateMeanPlusStdDev(activeHours.map { hourlyCounts[it].toDouble() })
+        val dishDynamicThreshold = calculateMeanPlusStdDev(activeHours.map { hourlyDishes[it].toDouble() })
 
-        // Mốc sàn tối thiểu để đạt trạng thái giờ cao điểm thực tế
         val minPeakOrders = 8
         val minPeakDishes = 40
 
@@ -622,12 +893,12 @@ object SmartQueueEngine {
             val count = hourlyCounts[hour]
             val dishes = hourlyDishes[hour]
             val meetsVolumeFloor = count >= minPeakOrders || dishes >= minPeakDishes
-            val isStatisticalPeak = count >= dynamicThreshold
+            val isStatisticalPeak = count >= orderDynamicThreshold || dishes >= dishDynamicThreshold
             val isScheduledRushWindow = (hour == 11 || hour in 18..19)
 
             HourlyTrafficStat(
                 hour = hour,
-                label = String.format("%02d:00", hour),
+                label = String.format(Locale.US, "%02d:00", hour),
                 orderCount = count,
                 dishCount = dishes,
                 isPeakHour = meetsVolumeFloor && (isStatisticalPeak || isScheduledRushWindow)
@@ -636,7 +907,7 @@ object SmartQueueEngine {
     }
 
     /**
-     * Ước tính tổng thời gian nấu thô của 1 đơn hàng (có tính yếu tố nấu song song nhẹ khi > 1 món)
+     * Ước tính tổng thời gian nấu thô của 1 đơn hàng (có tính nấu song song nhẹ khi > 1 món)
      */
     fun estimateOrderRawPrepMinutes(
         order: Order,
@@ -651,7 +922,7 @@ object SmartQueueEngine {
         var sumMinutes = 0
         var maxSingleDish = 0
         items.forEach { item ->
-            val unitPrep = menuPrepTimeMap[item.name.trim().lowercase()] ?: DEFAULT_DISH_PREP_MIN
+            val unitPrep = lookupPrepTime(item.name, menuPrepTimeMap)
             // Mỗi phần thêm cùng 1 món chỉ tốn thêm 35% thời gian nhờ nấu chung mẻ
             val itemTotal = unitPrep + ((item.quantity - 1) * unitPrep * 0.35).roundToInt()
             sumMinutes += itemTotal

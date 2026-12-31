@@ -524,6 +524,7 @@ private fun statusLabel(status: OrderStatus): String {
         OrderStatus.CONFIRMED -> "Đã xác nhận"
         OrderStatus.PREPARING -> "Đang chế biến"
         OrderStatus.READY -> "Sẵn sàng"
+        OrderStatus.SERVED -> "Chờ thanh toán"
         OrderStatus.COMPLETED -> "Hoàn tất"
         OrderStatus.CANCELLED -> "Đã hủy"
     }
@@ -535,6 +536,7 @@ private fun statusColor(status: OrderStatus): Color {
         OrderStatus.CONFIRMED -> BluePrimary
         OrderStatus.PREPARING -> Color(0xFFEF6C00)
         OrderStatus.READY -> Color(0xFF2E7D32)
+        OrderStatus.SERVED -> Color(0xFF7B1FA2)
         OrderStatus.COMPLETED -> Color(0xFF2E7D32)
         OrderStatus.CANCELLED -> RedAccent
     }

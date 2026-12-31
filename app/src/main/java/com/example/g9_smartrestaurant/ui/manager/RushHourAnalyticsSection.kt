@@ -75,16 +75,17 @@ fun RushHourAnalyticsSection(
         allOrders.filter { it.createdAt >= startOfToday }
     }
 
-    val occupiedTablesCount = remember(todayOrders) {
-        todayOrders
+    val occupiedTablesCount = remember(allOrders) {
+        allOrders
             .filter {
-                it.status == OrderStatus.PLACED ||
+                it.status == OrderStatus.SERVED ||
+                        it.status == OrderStatus.PLACED ||
                         it.status == OrderStatus.CONFIRMED ||
                         it.status == OrderStatus.PREPARING ||
                         it.status == OrderStatus.READY
             }
-            .map { it.tableNumber }
-            .filter { it.isNotBlank() }
+            .mapNotNull { it.tableNumber.filter { ch -> ch.isDigit() }.toIntOrNull() }
+            .filter { it in 1..20 }
             .distinct()
             .count()
     }
@@ -230,7 +231,7 @@ fun RushHourAnalyticsSection(
             }
         }
 
-        // --- PHẦN 2: BIỂU ĐỒ LƯU LƯỢNG TRONG NGÀY (09:00 - 22:00) ---
+        // --- PHẦN 2: BIỂU ĐỒ LƯU LƯỢNG TRONG NGÀY (08:00 - 22:00) ---
         Card(
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = Color.White),
@@ -325,11 +326,12 @@ fun RushHourAnalyticsSection(
 
                             Text(
                                 text = "${stat.hour}h",
-                                fontSize = 9.sp,
+                                fontSize = 8.sp,
                                 fontWeight = if (stat.isPeakHour || isSelected) FontWeight.Bold else FontWeight.Normal,
                                 color = if (stat.isPeakHour) PeakRed else Color.Gray,
                                 textAlign = TextAlign.Center,
-                                maxLines = 1
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
