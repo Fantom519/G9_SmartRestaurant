@@ -5,11 +5,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForwardIos
 import androidx.compose.material.icons.filled.TableRestaurant
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -21,9 +24,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.g9_smartrestaurant.model.Order
+import com.example.g9_smartrestaurant.model.OrderStatus
 import com.example.g9_smartrestaurant.ui.theme.BluePrimary
 import com.example.g9_smartrestaurant.ui.theme.RedAccent
 import com.google.firebase.firestore.FirebaseFirestore
+import java.text.DecimalFormat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class TableStatus {
     EMPTY,      // Bàn trống (Màu trắng)
@@ -35,7 +43,7 @@ data class TableItem(
     val id: String,
     val name: String,
     val status: TableStatus,
-    val activeOrder: Order? = null
+    val activeOrders: List<Order> = emptyList()
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -45,14 +53,17 @@ fun TableManagementScreen(
 ) {
     val context = LocalContext.current
     val db = remember { FirebaseFirestore.getInstance() }
+    val formatter = remember { DecimalFormat("#,###đ") }
+    val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
     var activeOrders by remember { mutableStateOf<List<Order>>(emptyList()) }
     var tableStatusMap by remember { mutableStateOf(emptyMap<String, String>()) }
     var isLoading by remember { mutableStateOf(true) }
 
     var selectedTableForAction by remember { mutableStateOf<TableItem?>(null) }
+    var selectedTableOrdersDialog by remember { mutableStateOf<TableItem?>(null) }
 
-    // 1. LẮNG NGHE ĐƠN HÀNG DÀNH CHO BÀN CÓ KHÁCH (OCCUPIED)
+    // 1. LẮNG NGHE TẤT CẢ ĐƠN HÀNG ĐANG HOẠT ĐỘNG
     LaunchedEffect(Unit) {
         db.collection("orders")
             .whereIn("status", listOf("PLACED", "CONFIRMED", "PREPARING", "READY"))
@@ -60,18 +71,17 @@ fun TableManagementScreen(
                 if (error == null && snapshot != null) {
                     activeOrders = snapshot.documents.mapNotNull { doc ->
                         doc.toObject(Order::class.java)?.copy(id = doc.id)
-                    }
+                    }.sortedBy { it.createdAt }
                 }
             }
     }
 
-    // 2. LẮNG NGHE COLLECTION 'tables' TRÊN FIRESTORE (NẾU CHƯA CÓ SẼ TỰ ĐỘNG KHỞI TẠO 20 BÀN)
+    // 2. LẮNG NGHE COLLECTION 'tables' TRÊN FIRESTORE
     LaunchedEffect(Unit) {
         db.collection("tables").addSnapshotListener { snapshot, error ->
             isLoading = false
             if (error == null && snapshot != null) {
                 if (snapshot.isEmpty) {
-                    // Tự động khởi tạo 20 bàn trống lên Firestore lần đầu chạy
                     (1..20).forEach { i ->
                         val tableName = "Bàn %02d".format(i)
                         val docId = "table_%02d".format(i)
@@ -94,20 +104,34 @@ fun TableManagementScreen(
         }
     }
 
-    // 3. TÍNH TOÁN DANH SÁCH 20 BÀN THỜI GIAN THỰC (XÓA SẠCH HARDCODE)
+    // 3. GOM TOÀN BỘ ĐƠN ACTIVE THEO TỪNG BÀN (1..20)
     val tablesList = remember(activeOrders, tableStatusMap) {
         (1..20).map { i ->
             val tableName = "Bàn %02d".format(i)
             val docId = "table_%02d".format(i)
-            val matchingOrder = activeOrders.find { it.tableNumber.equals(tableName, ignoreCase = true) }
+            val matchingOrders = activeOrders.filter { order ->
+                val idx = order.tableNumber.filter { it.isDigit() }.toIntOrNull()
+                idx == i || order.tableNumber.equals(tableName, ignoreCase = true)
+            }
             val dbStatusStr = tableStatusMap[tableName] ?: "EMPTY"
 
             val status = when {
-                matchingOrder != null -> TableStatus.OCCUPIED
+                matchingOrders.isNotEmpty() -> TableStatus.OCCUPIED
                 dbStatusStr == "RESERVED" -> TableStatus.RESERVED
                 else -> TableStatus.EMPTY
             }
-            TableItem(id = docId, name = tableName, status = status, activeOrder = matchingOrder)
+            TableItem(id = docId, name = tableName, status = status, activeOrders = matchingOrders)
+        }
+    }
+
+    // Tự động trả trạng thái bàn về EMPTY trên Firestore khi không còn đơn active
+    LaunchedEffect(tablesList, tableStatusMap) {
+        tablesList.forEach { table ->
+            val dbStatusStr = tableStatusMap[table.name]
+            if (table.status == TableStatus.EMPTY && dbStatusStr == "OCCUPIED") {
+                db.collection("tables").document(table.id)
+                    .update("status", "EMPTY")
+            }
         }
     }
 
@@ -125,7 +149,6 @@ fun TableManagementScreen(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // THANH THỐNG KÊ TỔNG QUAN
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -165,8 +188,12 @@ fun TableManagementScreen(
                         modifier = Modifier
                             .height(95.dp)
                             .clickable {
-                                if (table.status == TableStatus.OCCUPIED && table.activeOrder != null) {
-                                    onOrderClick(table.activeOrder)
+                                if (table.status == TableStatus.OCCUPIED && table.activeOrders.isNotEmpty()) {
+                                    if (table.activeOrders.size == 1) {
+                                        onOrderClick(table.activeOrders.first())
+                                    } else {
+                                        selectedTableOrdersDialog = table
+                                    }
                                 } else {
                                     selectedTableForAction = table
                                 }
@@ -199,9 +226,20 @@ fun TableManagementScreen(
                             val statusLabel = when (table.status) {
                                 TableStatus.EMPTY -> "Trống"
                                 TableStatus.RESERVED -> "Đã đặt"
-                                TableStatus.OCCUPIED -> "#${table.activeOrder?.id?.takeLast(4)?.uppercase()}"
+                                TableStatus.OCCUPIED -> {
+                                    if (table.activeOrders.size > 1) {
+                                        "${table.activeOrders.size} đơn"
+                                    } else {
+                                        "#${table.activeOrders.firstOrNull()?.id?.takeLast(4)?.uppercase()}"
+                                    }
+                                }
                             }
-                            Text(statusLabel, fontSize = 10.sp, color = textColor.copy(alpha = 0.8f))
+                            Text(
+                                text = statusLabel,
+                                fontSize = 10.sp,
+                                fontWeight = if (table.activeOrders.size > 1) FontWeight.Bold else FontWeight.Normal,
+                                color = textColor.copy(alpha = 0.9f)
+                            )
                         }
                     }
                 }
@@ -209,7 +247,105 @@ fun TableManagementScreen(
         }
     }
 
-    // DIALOG THAO TÁC CỦA QUẢN LÝ (ĐẶT BÀN TRƯỚC / GIẢI PHÓNG BÀN)
+    // DIALOG HIỂN THỊ DANH SÁCH NHIỀU ĐƠN HÀNG TẠI CÙNG 1 BÀN
+    selectedTableOrdersDialog?.let { table ->
+        AlertDialog(
+            onDismissRequest = { selectedTableOrdersDialog = null },
+            shape = RoundedCornerShape(20.dp),
+            containerColor = Color.White,
+            title = {
+                Column {
+                    Text(
+                        text = "${table.name} (${table.activeOrders.size} đơn đang phục vụ)",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp,
+                        color = BluePrimary
+                    )
+                    Text(
+                        text = "Chọn đơn bên dưới để xem chi tiết",
+                        fontSize = 12.sp,
+                        color = Color.Gray
+                    )
+                }
+            },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(table.activeOrders, key = { it.id }) { order ->
+                        val statusText = when (order.status) {
+                            OrderStatus.PLACED -> "Chờ xác nhận"
+                            OrderStatus.CONFIRMED -> "Đã xác nhận"
+                            OrderStatus.PREPARING -> "Đang nấu"
+                            OrderStatus.READY -> "Sẵn sàng"
+                            else -> "Đang xử lý"
+                        }
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedTableOrdersDialog = null
+                                    onOrderClick(order)
+                                },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFFF8FAFC))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            text = "Đơn #${order.id.takeLast(6).uppercase()}",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 14.sp,
+                                            color = BluePrimary
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "• ${timeFormatter.format(Date(order.createdAt))}",
+                                            fontSize = 11.sp,
+                                            color = Color.Gray
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = "${order.items.sumOf { it.quantity }} món • $statusText",
+                                        fontSize = 12.sp,
+                                        color = Color.DarkGray
+                                    )
+                                    Text(
+                                        text = formatter.format(order.total),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = RedAccent
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowForwardIos,
+                                    contentDescription = null,
+                                    tint = BluePrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { selectedTableOrdersDialog = null }) {
+                    Text("Đóng", fontWeight = FontWeight.Bold, color = BluePrimary)
+                }
+            }
+        )
+    }
+
+    // DIALOG THAO TÁC BÀN TRỐNG / ĐÃ ĐẶT
     selectedTableForAction?.let { table ->
         AlertDialog(
             onDismissRequest = { selectedTableForAction = null },

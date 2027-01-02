@@ -1,6 +1,7 @@
 package com.example.g9_smartrestaurant.ui.customer
 
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -9,6 +10,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Remove
@@ -25,15 +27,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.g9_smartrestaurant.domain.calculator.OperatingTimeProfile
+import com.example.g9_smartrestaurant.domain.calculator.SmartQueueEngine
 import com.example.g9_smartrestaurant.model.CartItem
 import com.example.g9_smartrestaurant.model.Order
 import com.example.g9_smartrestaurant.model.OrderStatus
 import com.example.g9_smartrestaurant.ui.theme.BgLight
 import com.example.g9_smartrestaurant.ui.theme.BluePrimary
 import com.example.g9_smartrestaurant.ui.theme.RedAccent
+import com.example.g9_smartrestaurant.utils.NotificationHelper
 import com.google.firebase.firestore.FirebaseFirestore
-import java.text.DecimalFormat
 import com.google.firebase.firestore.SetOptions
+import java.text.DecimalFormat
 
 @Composable
 fun CartTabContent(
@@ -51,6 +56,16 @@ fun CartTabContent(
     val itemList = cartItems.values.toList()
     val totalPrice = itemList.sumOf { it.menuItem.price * it.quantity }
     var isSubmitting by remember { mutableStateOf(false) }
+
+    // Tính thời gian chế biến dự kiến & kiểm tra khung giờ cao điểm
+    val cartOrderItems = remember(itemList) { itemList.map { it.toOrderItem() } }
+    val cartPrepMap = remember(itemList) {
+        itemList.associate { it.menuItem.name.trim().lowercase() to it.menuItem.prepTime.toInt() }
+    }
+    val estimatedPrepMin = remember(cartOrderItems, cartPrepMap) {
+        SmartQueueEngine.estimateItemsPrepMinutes(cartOrderItems, cartPrepMap)
+    }
+    val timeProfile = remember { SmartQueueEngine.detectOperatingProfile() }
 
     Column(
         modifier = Modifier
@@ -237,23 +252,64 @@ fun CartTabContent(
                         Text(formatter.format(totalPrice), fontSize = 18.sp, fontWeight = FontWeight.Bold, color = RedAccent)
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AccessTime,
+                            contentDescription = null,
+                            tint = BluePrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Thời gian chế biến ước tính: ~$estimatedPrepMin phút",
+                            fontSize = 12.sp,
+                            color = BluePrimary,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Banner minh bạch giờ cao điểm cho Khách hàng
+                    if (timeProfile == OperatingTimeProfile.LUNCH_PEAK || timeProfile == OperatingTimeProfile.DINNER_PEAK) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFFFFF3E0),
+                            border = BorderStroke(1.dp, Color(0xFFFFB74D)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                        ) {
+                            Text(
+                                text = "⏰ Đang trong ${timeProfile.label}: Bếp sẽ ưu tiên ra trước món nhanh để bàn bạn sớm dùng bữa.",
+                                fontSize = 12.sp,
+                                color = Color(0xFFE65100),
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
 
                     Button(
                         onClick = {
                             isSubmitting = true
+                            val totalDishes = itemList.sumOf { it.quantity }
                             val newOrder = Order(
                                 customerId = currentUserId,
-                                tableNumber = selectedTableNumber, // TRUYỀN SELECTED TABLE ĐỘNG
-                                items = itemList.map { it.toOrderItem() },
+                                tableNumber = selectedTableNumber,
+                                items = cartOrderItems,
                                 total = totalPrice,
+                                eta = estimatedPrepMin,
                                 status = OrderStatus.PLACED,
                                 createdAt = System.currentTimeMillis()
                             )
 
                             db.collection("orders").add(newOrder)
                                 .addOnSuccessListener { docRef ->
-                                    // CẬP NHẬT HOẶC TẠO MỚI TRẠNG THÁI BÀN 'OCCUPIED'
+                                    // 1. Cập nhật trạng thái bàn 'OCCUPIED'
                                     val tableIndex = selectedTableNumber.filter { it.isDigit() }.toIntOrNull() ?: 1
                                     val tableDocId = "table_%02d".format(tableIndex)
 
@@ -262,6 +318,15 @@ fun CartTabContent(
                                         "status" to "OCCUPIED"
                                     )
                                     db.collection("tables").document(tableDocId).set(tableData, SetOptions.merge())
+
+                                    // 2. Gửi thông báo đơn hàng mới cho NHÂN VIÊN (STAFF)
+                                    NotificationHelper.sendNotification(
+                                        title = "Đơn hàng mới tại $selectedTableNumber",
+                                        message = "Khách vừa đặt $totalDishes món (${formatter.format(totalPrice)}). Vui lòng kiểm tra và xác nhận đơn!",
+                                        type = "ORDER_NEW",
+                                        targetRole = "STAFF",
+                                        orderId = docRef.id
+                                    )
 
                                     isSubmitting = false
                                     Toast.makeText(context, "🎉 Đặt món thành công tại $selectedTableNumber!", Toast.LENGTH_LONG).show()
